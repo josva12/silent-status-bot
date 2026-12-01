@@ -1,8 +1,11 @@
 {
   "name": "silent-status-bot",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "High-performance silent status viewer, anti-delete, and media utility bot designed by Josva",
   "main": "index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "start": "node index.js"
   },
@@ -11,6 +14,11 @@
     "pino": "^9.5.0",
     "qrcode-terminal": "^0.12.0",
     "wa-sticker-formatter": "^4.4.4"
+  },
+  "allowScripts": {
+    "@whiskeysockets/baileys@7.0.0-rc14": true,
+    "protobufjs": true,
+    "sharp": true
   },
   "keywords": [
     "whatsapp",

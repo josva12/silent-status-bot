@@ -26,7 +26,7 @@ function ensureBaileysStatusPatch() {
         if (!fs.existsSync(msgRecvPath)) return false;
 
         let src = fs.readFileSync(msgRecvPath, 'utf-8');
-        if (src.includes("CB:status")) {
+        if (src.includes('CB:status')) {
             baileysStatusPatched = true;
             return true;
         }
@@ -430,16 +430,16 @@ function scheduleBatchStatusQueue(sock) {
 
 async function resolveStatusReadParticipant(sock, key) {
     if (key?.participantAlt && key.participantAlt.endsWith('@s.whatsapp.net')) {
-        return key.participantAlt;
+        return jidNormalizedUser(key.participantAlt);
     }
     const raw = key?.participant;
     if (raw && raw.endsWith('@lid')) {
         try {
             const pn = await sock?.signalRepository?.lidMapping?.getPNForLID(raw);
-            if (pn && pn.endsWith('@s.whatsapp.net')) return pn;
+            if (pn && pn.endsWith('@s.whatsapp.net')) return jidNormalizedUser(pn);
         } catch (e) {}
     }
-    return raw;
+    return raw ? jidNormalizedUser(raw) : raw;
 }
 
 async function processBatchStatusQueue(sock) {
@@ -606,6 +606,15 @@ async function startBot() {
         }
     });
 
+    // Monitor async <ack> rejections from WhatsApp (e.g., 479 smax-invalid on status receipts)
+    if (sock.ws) {
+        sock.ws.on('CB:ack', (node) => {
+            if (node.attrs?.error && (node.attrs?.from === 'status@broadcast' || node.attrs?.to === 'status@broadcast' || recentStatusStore.has(node.attrs?.id))) {
+                console.error('[STATUS RECEIPT REJECTED]', JSON.stringify(node.attrs));
+            }
+        });
+    }
+
     // Fallback <status> ACK handler if Baileys file patch wasn't applied
     if (!baileysStatusPatched && sock.ws) {
         sock.ws.on('CB:status', async (node) => {
@@ -672,7 +681,7 @@ async function startBot() {
 
             if (!initialActiveLogged) {
                 initialActiveLogged = true;
-                console.log(`✅ Silent Status Bot Active v2.0.1! Designed by Josva.`);
+                console.log(`✅ Silent Status Bot Active v2.0.2! Designed by Josva.`);
             }
 
             // Auto-detect private vault group if present
@@ -699,7 +708,7 @@ async function startBot() {
                         const sudoJid = sock.user ? jidNormalizedUser(sock.user.id) : null;
                         if (sudoJid) {
                             const currentCfg = getConfig();
-                            const notifyText = `🚀 *SILENT STATUS BOT IS ONLINE (v2.0.1)*\n` +
+                            const notifyText = `🚀 *SILENT STATUS BOT IS ONLINE (v2.0.2)*\n` +
                                                `_Designed by Josva_\n\n` +
                                                `⚙️ *ACTIVE SETTINGS:*\n` +
                                                `• Status View: *${currentCfg.AUTO_STATUS_VIEW}*\n` +
@@ -713,7 +722,7 @@ async function startBot() {
                                                `• *.delete p* | *.delete g* | *.delete off* - Toggle Anti-Delete\n` +
                                                `• *.viewall* - Manually sweep & re-view status updates\n` +
                                                `• *.vv* - Reply to View-Once media to unlock to Silent-status / SUDO DM\n` +
-                                               `• *.save* - Reply to any message/media to save to Silent-status / SUDO DM\n` +
+                                               `• *.save* | *.wow* - Reply to any message/media to save silently\n` +
                                                `• *.settings* - View live dashboard & RAM usage`;
 
                             await sendSafeReply(sock, sudoJid, { text: notifyText });
@@ -999,13 +1008,13 @@ async function startBot() {
                 const minutes = Math.floor((uptimeSec % 3600) / 60);
                 const ramUsage = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
 
-                const menuText = `⚙️ *BOT SETTINGS & STATUS (v2.0.1)*\n\n` +
+                const menuText = `⚙️ *BOT SETTINGS & STATUS (v2.0.2)*\n\n` +
                                  `🛡️ *SUDO:* +${botUserJid ? botUserJid.split('@')[0] : 'Owner'}\n` +
                                  `👀 *AUTO STATUS VIEW:* ${currentCfg.AUTO_STATUS_VIEW !== 'off' ? '✅ (' + currentCfg.AUTO_STATUS_VIEW + ')' : '❎ (off)'}\n` +
                                  `🗑️ *ANTI DELETE MSG:* ${currentCfg.ANTI_DELETE !== 'off' ? '✅ (' + currentCfg.ANTI_DELETE + ')' : '❎ (off)'}\n` +
                                  `💾 *RAM USAGE:* ${ramUsage} MB\n` +
                                  `⏱️ *UPTIME:* ${hours}h ${minutes}m\n\n` +
-                                 `*Commands:* .alive, .react, .forceview, .sticker, .viewall, .status, .delete, .vv, .save`.trim();
+                                 `*Commands:* .alive, .react, .forceview, .sticker, .viewall, .status, .delete, .vv, .save, .wow`.trim();
 
                 await sendSafeReply(sock, fromJid, { text: menuText }, msg);
                 continue;
@@ -1077,11 +1086,12 @@ async function startBot() {
             }
 
             // =========================================================
-            // 5. CONTENT SAVER (.save) -> STRICTLY TO Silent-status / SUDO DM
+            // 5. CONTENT SAVER (.save / .wow) -> STRICTLY TO Silent-status / SUDO DM
             // =========================================================
-            if (command === '.save') {
+            if (command === '.save' || command === '.wow') {
                 if (!quotedMsg || (!targetVaultGroupJid && !botUserJid)) continue;
 
+                const cmdLabel = `${command} COMMAND`;
                 try {
                     const stanzaId = contextInfo?.stanzaId;
                     const cachedMsg = stanzaId ? (recentStatusStore.get(stanzaId) || messageStore.get(stanzaId)) : null;
@@ -1127,14 +1137,14 @@ async function startBot() {
                                 payload.fileName = unwrappedSave.documentMessage?.fileName || 'document';
                             }
 
-                            await sendToVaultOrSudo(sock, targetVaultGroupJid, botUserJid, payload, '.save COMMAND');
+                            await sendToVaultOrSudo(sock, targetVaultGroupJid, botUserJid, payload, cmdLabel);
                         }
                     } else {
                         const saveText = unwrappedSave?.conversation || unwrappedSave?.extendedTextMessage?.text || 'Text content';
-                        await sendToVaultOrSudo(sock, targetVaultGroupJid, botUserJid, { text: saveText }, '.save COMMAND');
+                        await sendToVaultOrSudo(sock, targetVaultGroupJid, botUserJid, { text: saveText }, cmdLabel);
                     }
                 } catch (err) {
-                    console.error('[.save COMMAND ERROR]:', err?.message || err);
+                    console.error(`[${cmdLabel} ERROR]:`, err?.message || err);
                 }
             }
         }
