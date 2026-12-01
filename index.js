@@ -16,6 +16,62 @@ const fs = require('fs');
 const path = require('path');
 
 // =========================================================
+// BAILEYS 7.0.0-rc14 <status> STANZA SELF-PATCHER (#2858 / #2903)
+// =========================================================
+let baileysStatusPatched = false;
+
+function ensureBaileysStatusPatch() {
+    try {
+        const msgRecvPath = path.join(__dirname, 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'messages-recv.js');
+        if (!fs.existsSync(msgRecvPath)) return false;
+
+        let src = fs.readFileSync(msgRecvPath, 'utf-8');
+        if (src.includes("CB:status")) {
+            baileysStatusPatched = true;
+            return true;
+        }
+
+        const handleStatusSnippet =
+            `const handleStatus = async (node) => {\n` +
+            `    try {\n` +
+            `        const from = node.attrs?.from;\n` +
+            `        const hasEnc = Array.isArray(node.content) && node.content.some(c => c?.tag === 'enc');\n` +
+            `        if ((from === 'status@broadcast' || (typeof from === 'string' && from.endsWith('@g.us'))) && hasEnc) {\n` +
+            `            await handleMessage(node);\n` +
+            `        } else {\n` +
+            `            await sendMessageAck(node);\n` +
+            `        }\n` +
+            `    } catch (error) {\n` +
+            `        onUnexpectedError(error, 'handling status stanza');\n` +
+            `        try { await sendMessageAck(node); } catch {}\n` +
+            `    }\n` +
+            `};\n`;
+
+        const mapRegex = /(const\s+offlineNodeProcessor\s*=\s*makeOfflineNodeProcessor\s*\(\s*new\s+Map\s*\(\s*\[[\s\S]*?\[['"]notification['"]\s*,\s*handleNotification\])/;
+        const wsRegex = /(ws\.on\(['"]CB:notification['"][\s\S]*?\}\);)/;
+
+        if (!mapRegex.test(src) || !wsRegex.test(src)) {
+            console.warn('[BAILEYS PATCH] Could not locate messages-recv.js anchors; using fallback CB:status ack.');
+            return false;
+        }
+
+        src = src.replace(mapRegex, `${handleStatusSnippet}$1,\n        ['status', handleStatus]`);
+        src = src.replace(
+            wsRegex,
+            `$1\n    ws.on('CB:status', async (node) => {\n        await processNode('status', node, 'handling status stanza', handleStatus).catch(error => onUnexpectedError(error, 'acking status stanza'));\n    });`
+        );
+
+        fs.writeFileSync(msgRecvPath, src, 'utf-8');
+        baileysStatusPatched = true;
+        console.log('[BAILEYS PATCH] Applied CB:status & status-receipt handler to messages-recv.js.');
+        return true;
+    } catch (err) {
+        console.warn('[BAILEYS PATCH] Failed to patch messages-recv.js:', err?.message || err);
+        return false;
+    }
+}
+
+// =========================================================
 // UNIVERSAL NOISE & CRYPTO ERROR INTERCEPTOR (SELF-HEALING)
 // =========================================================
 const authDir = path.join(__dirname, 'auth_info');
@@ -477,6 +533,7 @@ async function forceSweepAndReadStatuses(sock) {
 // =========================================================
 async function startBot() {
     if (!makeWASocket) {
+        ensureBaileysStatusPatch();
         const baileys = await import('@whiskeysockets/baileys');
         makeWASocket = baileys.makeWASocket || baileys.default;
         ({
@@ -548,6 +605,23 @@ async function startBot() {
             return undefined;
         }
     });
+
+    // Fallback <status> ACK handler if Baileys file patch wasn't applied
+    if (!baileysStatusPatched && sock.ws) {
+        sock.ws.on('CB:status', async (node) => {
+            try {
+                const attrs = {
+                    id: node.attrs?.id,
+                    to: node.attrs?.from,
+                    class: 'status',
+                    ...(node.attrs?.type ? { type: node.attrs.type } : {}),
+                    ...(node.attrs?.participant ? { participant: node.attrs.participant } : {}),
+                    ...(node.attrs?.recipient ? { recipient: node.attrs.recipient } : {})
+                };
+                await sock.sendNode({ tag: 'ack', attrs });
+            } catch (e) {}
+        });
+    }
 
     if (usePairingCode && !sock.authState.creds.registered) {
         setTimeout(async () => {
