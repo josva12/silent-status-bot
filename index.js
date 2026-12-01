@@ -191,6 +191,59 @@ function unwrapMessage(msg) {
     return m;
 }
 
+function toByteBuffer(val) {
+    if (!val) return val;
+    if (Buffer.isBuffer(val) || val instanceof Uint8Array) return Buffer.from(val);
+    if (val?.type === 'Buffer' && Array.isArray(val.data)) return Buffer.from(val.data);
+    if (typeof val === 'object') {
+        const keys = Object.keys(val);
+        if (keys.length > 0 && keys.every(k => /^\d+$/.test(k))) {
+            return Buffer.from(keys.sort((a, b) => Number(a) - Number(b)).map(k => val[k]));
+        }
+    }
+    return val;
+}
+
+function normalizeMediaMessageBytes(unwrappedMsg) {
+    if (!unwrappedMsg || typeof unwrappedMsg !== 'object') return unwrappedMsg;
+    const mediaType = getContentType ? getContentType(unwrappedMsg) : null;
+    const mediaNode = mediaType ? unwrappedMsg[mediaType] : null;
+    if (mediaNode && typeof mediaNode === 'object') {
+        if (mediaNode.mediaKey) mediaNode.mediaKey = toByteBuffer(mediaNode.mediaKey);
+        if (mediaNode.fileSha256) mediaNode.fileSha256 = toByteBuffer(mediaNode.fileSha256);
+        if (mediaNode.fileEncSha256) mediaNode.fileEncSha256 = toByteBuffer(mediaNode.fileEncSha256);
+    }
+    return unwrappedMsg;
+}
+
+async function safeDownloadMedia(sock, targetMsgObj) {
+    normalizeMediaMessageBytes(targetMsgObj?.message);
+    const ctx = { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage };
+
+    try {
+        return await downloadMediaMessage(targetMsgObj, 'buffer', {}, ctx);
+    } catch (err) {
+        const status = err?.output?.statusCode ?? err?.status;
+        if ([403, 404, 410].includes(status) || String(err?.message || '').includes('Failed to fetch stream')) {
+            try {
+                console.log(`[MEDIA REUPLOAD] CDN returned ${status || 'fetch error'}, requesting media re-upload...`);
+                const refreshed = await Promise.race([
+                    sock.updateMediaMessage(targetMsgObj),
+                    new Promise((_, rej) => setTimeout(() => rej(new Error('Media reupload timed out (15s)')), 15000))
+                ]);
+                if (refreshed) {
+                    normalizeMediaMessageBytes(refreshed?.message);
+                    return await downloadMediaMessage(refreshed, 'buffer', {}, ctx);
+                }
+            } catch (reuploadErr) {
+                console.error('[MEDIA REUPLOAD FAILED]:', reuploadErr?.message || reuploadErr);
+                throw reuploadErr;
+            }
+        }
+        throw err;
+    }
+}
+
 function trackStatusKey(msg) {
     if (!msg || !msg.key || !msg.key.id) return;
     const existing = recentStatusStore.get(msg.key.id);
@@ -679,12 +732,7 @@ async function startBot() {
 
                         let mediaPayload = null;
                         if (innerType && ['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage', 'stickerMessage'].includes(innerType)) {
-                            const mediaBuffer = await downloadMediaMessage(
-                                { key: deletedMsg.key, message: unwrapped }, 
-                                'buffer', 
-                                {}, 
-                                { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
-                            ).catch(() => null);
+                            const mediaBuffer = await safeDownloadMedia(sock, { key: deletedMsg.key, message: unwrapped }).catch(() => null);
 
                             if (mediaBuffer) {
                                 const payload = { caption: `${header}*Deleted Media*`, mentions: [deletedMsg.participant] };
@@ -798,12 +846,7 @@ async function startBot() {
                             message: unwrappedMedia
                         } : msg;
 
-                        const mediaBuffer = await downloadMediaMessage(
-                            targetMsgObj,
-                            'buffer',
-                            {},
-                            { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
-                        ).catch(() => null);
+                        const mediaBuffer = await safeDownloadMedia(sock, targetMsgObj).catch(() => null);
 
                         if (mediaBuffer) {
                             const { Sticker, StickerTypes } = require('wa-sticker-formatter');
@@ -907,27 +950,27 @@ async function startBot() {
 
                 if (['imageMessage', 'videoMessage', 'audioMessage'].includes(voType)) {
                     const mediaNode = unwrappedVO[voType];
-                    if (!mediaNode?.mediaKey || mediaNode.mediaKey.length === 0) {
+                    if (!mediaNode?.mediaKey || (typeof mediaNode.mediaKey === 'object' && Object.keys(mediaNode.mediaKey).length === 0)) {
                         console.log('[.vv COMMAND] Blocked: Empty mediaKey (re-pair with Android browser if on old web session).');
                         continue;
                     }
 
                     try {
+                        const fallbackFromMe = contextInfo?.participant
+                            ? (areJidsSameUser(contextInfo.participant, botUserJid) || (botLid && areJidsSameUser(contextInfo.participant, botLid)))
+                            : false;
+
                         const targetMsgObj = {
                             key: cachedMsg?.key || {
                                 remoteJid: contextInfo?.remoteJid || fromJid,
                                 id: stanzaId,
-                                participant: contextInfo?.participant
+                                participant: contextInfo?.participant,
+                                fromMe: fallbackFromMe
                             },
                             message: unwrappedVO
                         };
 
-                        const buffer = await downloadMediaMessage(
-                            targetMsgObj,
-                            'buffer',
-                            {},
-                            { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
-                        );
+                        const buffer = await safeDownloadMedia(sock, targetMsgObj);
 
                         if (buffer) {
                             const originParticipant = contextInfo?.participant || cachedMsg?.key?.participant || fromJid;
@@ -972,21 +1015,21 @@ async function startBot() {
                     const saveType = unwrappedSave ? getContentType(unwrappedSave) : null;
 
                     if (['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage', 'stickerMessage'].includes(saveType)) {
+                        const fallbackFromMe = contextInfo?.participant
+                            ? (areJidsSameUser(contextInfo.participant, botUserJid) || (botLid && areJidsSameUser(contextInfo.participant, botLid)))
+                            : false;
+
                         const targetMsgObj = {
                             key: cachedMsg?.key || {
                                 remoteJid: contextInfo?.remoteJid || fromJid,
                                 id: stanzaId,
-                                participant: contextInfo?.participant
+                                participant: contextInfo?.participant,
+                                fromMe: fallbackFromMe
                             },
                             message: unwrappedSave
                         };
 
-                        const buffer = await downloadMediaMessage(
-                            targetMsgObj,
-                            'buffer',
-                            {},
-                            { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
-                        );
+                        const buffer = await safeDownloadMedia(sock, targetMsgObj);
 
                         if (buffer) {
                             const payload = {};
