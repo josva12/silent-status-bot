@@ -1,13 +1,13 @@
 {
   "name": "silent-status-bot",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "High-performance silent status viewer, anti-delete, and media utility bot designed by Josva",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.12",
+    "@whiskeysockets/baileys": "7.0.0-rc14",
     "pino": "^9.5.0",
     "qrcode-terminal": "^0.12.0",
     "wa-sticker-formatter": "^4.4.4"

@@ -1,13 +1,14 @@
-const { 
-    default: makeWASocket, 
-    useMultiFileAuthState, 
+let makeWASocket,
+    useMultiFileAuthState,
     makeCacheableSignalKeyStore,
-    DisconnectReason, 
-    downloadMediaMessage, 
-    getContentType, 
+    DisconnectReason,
+    downloadMediaMessage,
+    getContentType,
     jidNormalizedUser,
-    areJidsSameUser
-} = require('@whiskeysockets/baileys');
+    areJidsSameUser,
+    fetchLatestBaileysVersion,
+    Browsers;
+
 const qrcodeTerminal = require('qrcode-terminal');
 const pino = require('pino');
 const readline = require('readline');
@@ -177,11 +178,16 @@ let targetVaultGroupJid = null;
 function unwrapMessage(msg) {
     if (!msg) return null;
     let m = msg;
-    if (m.ephemeralMessage?.message) m = m.ephemeralMessage.message;
-    if (m.viewOnceMessage?.message) m = m.viewOnceMessage.message;
-    if (m.viewOnceMessageV2?.message) m = m.viewOnceMessageV2.message;
-    if (m.viewOnceMessageV2Extension?.message) m = m.viewOnceMessageV2Extension.message;
-    if (m.documentWithCaptionMessage?.message) m = m.documentWithCaptionMessage.message;
+    for (let i = 0; i < 10 && m; i++) {
+        if (m.ephemeralMessage?.message) { m = m.ephemeralMessage.message; continue; }
+        if (m.viewOnceMessage?.message) { m = m.viewOnceMessage.message; continue; }
+        if (m.viewOnceMessageV2?.message) { m = m.viewOnceMessageV2.message; continue; }
+        if (m.viewOnceMessageV2Extension?.message) { m = m.viewOnceMessageV2Extension.message; continue; }
+        if (m.documentWithCaptionMessage?.message) { m = m.documentWithCaptionMessage.message; continue; }
+        if (m.associatedChildMessage?.message) { m = m.associatedChildMessage.message; continue; }
+        if (m.editedMessage?.message?.protocolMessage?.editedMessage) { m = m.editedMessage.message.protocolMessage.editedMessage; continue; }
+        break;
+    }
     return m;
 }
 
@@ -249,6 +255,31 @@ async function processSudoSendQueue() {
     }
 
     isSendingToSudo = false;
+}
+
+async function sendToVaultOrSudo(sock, vaultGroupJid, sudoJid, payload, logLabel) {
+    if (vaultGroupJid) {
+        try {
+            const res = await sock.sendMessage(vaultGroupJid, payload);
+            if (res?.key?.id) {
+                cacheOutgoingMessage(res);
+                console.log(`[${logLabel}] Delivered to Silent-status group (ID: ${res.key.id})`);
+                return res;
+            }
+        } catch (err) {
+            console.error(`[${logLabel}] Vault group send failed, falling back to SUDO DM:`, err?.message || err);
+        }
+    }
+
+    if (sudoJid) {
+        const res = await queueMessageToSudo(sock, sudoJid, payload);
+        if (res?.key?.id) {
+            console.log(`[${logLabel}] Delivered to SUDO DM (ID: ${res.key.id})`);
+        }
+        return res;
+    }
+
+    return null;
 }
 
 // =========================================================
@@ -352,9 +383,26 @@ async function forceSweepAndReadStatuses(sock) {
 // APPLICATION ENTRY & SOCKET INITIALIZATION
 // =========================================================
 async function startBot() {
+    if (!makeWASocket) {
+        const baileys = await import('@whiskeysockets/baileys');
+        makeWASocket = baileys.makeWASocket || baileys.default;
+        ({
+            useMultiFileAuthState,
+            makeCacheableSignalKeyStore,
+            DisconnectReason,
+            downloadMediaMessage,
+            getContentType,
+            jidNormalizedUser,
+            areJidsSameUser,
+            fetchLatestBaileysVersion,
+            Browsers
+        } = baileys);
+    }
+
     const credsPath = path.join(__dirname, 'auth_info', 'creds.json');
     const isRegisteredOnDisk = fs.existsSync(credsPath);
     const { state, saveCreds } = await useMultiFileAuthState('auth_info');
+    const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
     
     let usePairingCode = false;
     let userPhoneNumber = '';
@@ -383,6 +431,8 @@ async function startBot() {
     }
 
     const sock = makeWASocket({
+        ...(version ? { version } : {}),
+        browser: Browsers.android('13'),
         auth: {
             creds: state.creds,
             keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' }))
@@ -455,16 +505,16 @@ async function startBot() {
 
             if (!initialActiveLogged) {
                 initialActiveLogged = true;
-                console.log(`✅ Silent Status Bot Active v2.0.0! Designed by Josva.`);
+                console.log(`✅ Silent Status Bot Active v2.0.1! Designed by Josva.`);
             }
 
             // Auto-detect private vault group if present
             try {
                 const groups = await sock.groupFetchAllParticipating();
                 for (const jid in groups) {
-                    if (groups[jid].subject && groups[jid].subject.toLowerCase() === 'silent-status') {
+                    if (groups[jid].subject && groups[jid].subject.trim().toLowerCase().replace(/[\s_-]+/g, '-') === 'silent-status') {
                         targetVaultGroupJid = jid;
-                        console.log(`🎯 VAULT GROUP ACTIVE: "Silent-status" (${targetVaultGroupJid})`);
+                        console.log(`🎯 VAULT GROUP ACTIVE: "${groups[jid].subject}" (${targetVaultGroupJid})`);
                         break;
                     }
                 }
@@ -482,7 +532,7 @@ async function startBot() {
                         const sudoJid = sock.user ? jidNormalizedUser(sock.user.id) : null;
                         if (sudoJid) {
                             const currentCfg = getConfig();
-                            const notifyText = `🚀 *SILENT STATUS BOT IS ONLINE (v2.0.0)*\n` +
+                            const notifyText = `🚀 *SILENT STATUS BOT IS ONLINE (v2.0.1)*\n` +
                                                `_Designed by Josva_\n\n` +
                                                `⚙️ *ACTIVE SETTINGS:*\n` +
                                                `• Status View: *${currentCfg.AUTO_STATUS_VIEW}*\n` +
@@ -495,8 +545,8 @@ async function startBot() {
                                                `• *.status no-dl* | *.status off* - Toggle Status Auto-View\n` +
                                                `• *.delete p* | *.delete g* | *.delete off* - Toggle Anti-Delete\n` +
                                                `• *.viewall* - Manually sweep & re-view status updates\n` +
-                                               `• *.vv* - Reply to View-Once media to unlock to SUDO DM\n` +
-                                               `• *.save* - Reply to any message/media to save to SUDO DM\n` +
+                                               `• *.vv* - Reply to View-Once media to unlock to Silent-status / SUDO DM\n` +
+                                               `• *.save* - Reply to any message/media to save to Silent-status / SUDO DM\n` +
                                                `• *.settings* - View live dashboard & RAM usage`;
 
                             await sendSafeReply(sock, sudoJid, { text: notifyText });
@@ -556,9 +606,6 @@ async function startBot() {
                                (botUserJid && areJidsSameUser(senderJid, botUserJid)) || 
                                (botLid && areJidsSameUser(senderJid, botLid));
 
-            // CRITICAL FIX: Strictly send to botUserJid (@s.whatsapp.net) for phone decryption!
-            const resolvedSudoTarget = targetVaultGroupJid || botUserJid;
-
             // Cache incoming chat messages
             if (msg.key.id) {
                 messageStore.set(msg.key.id, {
@@ -575,15 +622,14 @@ async function startBot() {
                 }
             }
 
-            // Anti-Delete Protocol Listener (Routes to botUserJid with proper mimetype)
+            // Anti-Delete Protocol Listener (Routes to Silent-status group or falls back to botUserJid)
             const activeAntiDelete = currentCfg.ANTI_DELETE;
             if (type === 'protocolMessage' && msg.message.protocolMessage?.type === 0 && activeAntiDelete !== 'off') {
                 const deletedKey = msg.message.protocolMessage.key;
                 const deletedMsg = messageStore.get(deletedKey.id);
 
-                if (deletedMsg && botUserJid) {
+                if (deletedMsg && (targetVaultGroupJid || botUserJid)) {
                     try {
-                        const targetChat = activeAntiDelete === 'g' ? fromJid : resolvedSudoTarget;
                         const senderNumber = (deletedMsg.participant || fromJid).split('@')[0];
                         const header = `🗑️ *Anti-Delete Alert*\n👤 *Sender:* @${senderNumber}\n💬 *Chat:* ${isGroup ? 'Group' : 'Private'}\n\n`;
 
@@ -596,7 +642,7 @@ async function startBot() {
                                 { key: deletedMsg.key, message: unwrapped }, 
                                 'buffer', 
                                 {}, 
-                                { logger: pino({ level: 'silent' }) }
+                                { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
                             ).catch(() => null);
 
                             if (mediaBuffer) {
@@ -630,16 +676,16 @@ async function startBot() {
                         }
 
                         if (mediaPayload) {
-                            if (targetChat.endsWith('@g.us')) {
-                                const res = await sock.sendMessage(targetChat, mediaPayload);
+                            if (activeAntiDelete === 'g') {
+                                const res = await sock.sendMessage(fromJid, mediaPayload);
                                 if (res?.key?.id) cacheOutgoingMessage(res);
                             } else {
-                                queueMessageToSudo(sock, targetChat, mediaPayload).then(res => {
-                                    if (res?.key?.id) console.log(`[ANTI-DELETE TRIGGERED] Restored message cleanly to SUDO DM`);
-                                });
+                                await sendToVaultOrSudo(sock, targetVaultGroupJid, botUserJid, mediaPayload, 'ANTI-DELETE TRIGGERED');
                             }
                         }
-                    } catch (err) {}
+                    } catch (err) {
+                        console.error('[ANTI-DELETE ERROR]:', err?.message || err);
+                    }
                 }
             }
 
@@ -651,7 +697,8 @@ async function startBot() {
             const args = textContent.trim().split(/\s+/);
             const command = args[0].toLowerCase();
             const param = args[1] ? args[1].toLowerCase() : '';
-            const quotedMsg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+            const contextInfo = rawUnwrapped?.extendedTextMessage?.contextInfo || msg.message?.extendedTextMessage?.contextInfo;
+            const quotedMsg = contextInfo?.quotedMessage;
 
             // COMMAND: .alive / .ping
             if (['.alive', '.ping'].includes(command)) {
@@ -670,15 +717,13 @@ async function startBot() {
                 let reactionEmoji = textContent.replace(/^\.(react|reaction|r)/i, '').trim();
                 if (!reactionEmoji) reactionEmoji = '❤️';
 
-                const quotedInfo = msg.message?.extendedTextMessage?.contextInfo;
-
-                if (quotedInfo && quotedInfo.stanzaId) {
+                if (contextInfo && contextInfo.stanzaId) {
                     try {
                         const targetKey = {
                             remoteJid: fromJid,
-                            id: quotedInfo.stanzaId,
-                            participant: quotedInfo.participant,
-                            fromMe: areJidsSameUser(quotedInfo.participant, botUserJid)
+                            id: contextInfo.stanzaId,
+                            participant: contextInfo.participant,
+                            fromMe: areJidsSameUser(contextInfo.participant, botUserJid)
                         };
 
                         await sock.sendMessage(fromJid, {
@@ -704,11 +749,20 @@ async function startBot() {
                 if (['imageMessage', 'videoMessage'].includes(mediaType)) {
                     try {
                         const targetMsgObj = quotedMsg ? {
-                            key: { remoteJid: fromJid, id: msg.message.extendedTextMessage.contextInfo.stanzaId },
+                            key: {
+                                remoteJid: contextInfo?.remoteJid || fromJid,
+                                id: contextInfo?.stanzaId,
+                                participant: contextInfo?.participant
+                            },
                             message: unwrappedMedia
                         } : msg;
 
-                        const mediaBuffer = await downloadMediaMessage(targetMsgObj, 'buffer', {}, { logger: pino({ level: 'silent' }) }).catch(() => null);
+                        const mediaBuffer = await downloadMediaMessage(
+                            targetMsgObj,
+                            'buffer',
+                            {},
+                            { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
+                        ).catch(() => null);
 
                         if (mediaBuffer) {
                             const { Sticker, StickerTypes } = require('wa-sticker-formatter');
@@ -734,138 +788,164 @@ async function startBot() {
             }
 
             // DYNAMIC IN-CHAT COMMANDS (SUDO / OWNER ONLY)
-            if (isFromSudo) {
-                if (['.forceview', '.resync', '.review'].includes(command)) {
-                    const count = await forceSweepAndReadStatuses(sock);
-                    await sendSafeReply(sock, fromJid, { text: `Done! Force-reviewed and resynced ${count} status updates. 🚀` }, msg);
-                    continue;
-                }
+            if (!isFromSudo) continue;
 
-                if (command === '.viewall' || command === '.readstatus') {
-                    const count = await sweepAndReadStatuses(sock);
-                    await sendSafeReply(sock, fromJid, { text: `Done! Swept and re-viewed ${count} status updates. ✅` }, msg);
-                    continue;
-                }
+            if (['.forceview', '.resync', '.review'].includes(command)) {
+                const count = await forceSweepAndReadStatuses(sock);
+                await sendSafeReply(sock, fromJid, { text: `Done! Force-reviewed and resynced ${count} status updates. 🚀` }, msg);
+                continue;
+            }
 
-                if (command === '.status') {
-                    if (['no-dl', 'on', 'true'].includes(param)) {
-                        updateConfig({ AUTO_STATUS_VIEW: 'no-dl' });
-                        await sendSafeReply(sock, fromJid, { text: 'Done! Status View: [no-dl] ✅' }, msg);
-                    } else if (['off', 'false'].includes(param)) {
-                        updateConfig({ AUTO_STATUS_VIEW: 'off' });
-                        statusAggregator.clear();
-                        await sendSafeReply(sock, fromJid, { text: 'Done! Status View: [off] 🛑 (Permanently Disabled)' }, msg);
-                    } else {
-                        const currentCfg = getConfig();
-                        await sendSafeReply(sock, fromJid, { text: `Current Setting: Status View = [${currentCfg.AUTO_STATUS_VIEW}]\nUsage: .status no-dl | .status off` }, msg);
-                    }
-                    continue;
-                }
+            if (command === '.viewall' || command === '.readstatus') {
+                const count = await sweepAndReadStatuses(sock);
+                await sendSafeReply(sock, fromJid, { text: `Done! Swept and re-viewed ${count} status updates. ✅` }, msg);
+                continue;
+            }
 
-                if (command === '.delete') {
-                    if (param === 'p') {
-                        updateConfig({ ANTI_DELETE: 'p' });
-                        await sendSafeReply(sock, fromJid, { text: 'Done! Anti-Delete: [p] (Send to SUDO DM) 🗑️' }, msg);
-                    } else if (param === 'g') {
-                        updateConfig({ ANTI_DELETE: 'g' });
-                        await sendSafeReply(sock, fromJid, { text: 'Done! Anti-Delete: [g] (Send to Same Group) 🗑️' }, msg);
-                    } else if (['off', 'false'].includes(param)) {
-                        updateConfig({ ANTI_DELETE: 'off' });
-                        await sendSafeReply(sock, fromJid, { text: 'Done! Anti-Delete: [off] 🛑' }, msg);
-                    } else {
-                        const currentCfg = getConfig();
-                        await sendSafeReply(sock, fromJid, { text: `Current Setting: Anti-Delete = [${currentCfg.ANTI_DELETE}]\nUsage: .delete p | .delete g | .delete off` }, msg);
-                    }
-                    continue;
-                }
-
-                if (['.menu', '.settings', '.vars', '.help'].includes(command)) {
+            if (command === '.status') {
+                if (['no-dl', 'on', 'true'].includes(param)) {
+                    updateConfig({ AUTO_STATUS_VIEW: 'no-dl' });
+                    await sendSafeReply(sock, fromJid, { text: 'Done! Status View: [no-dl] ✅' }, msg);
+                } else if (['off', 'false'].includes(param)) {
+                    updateConfig({ AUTO_STATUS_VIEW: 'off' });
+                    pendingStatusMap.clear();
+                    await sendSafeReply(sock, fromJid, { text: 'Done! Status View: [off] 🛑 (Permanently Disabled)' }, msg);
+                } else {
                     const currentCfg = getConfig();
-                    const uptimeSec = Math.floor((Date.now() - startTime) / 1000);
-                    const hours = Math.floor(uptimeSec / 3600);
-                    const minutes = Math.floor((uptimeSec % 3600) / 60);
-                    const ramUsage = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
-
-                    const menuText = `⚙️ *BOT SETTINGS & STATUS (v2.0.0)*\n\n` +
-                                     `🛡️ *SUDO:* +${botUserJid ? botUserJid.split('@')[0] : 'Owner'}\n` +
-                                     `👀 *AUTO STATUS VIEW:* ${currentCfg.AUTO_STATUS_VIEW !== 'off' ? '✅ (' + currentCfg.AUTO_STATUS_VIEW + ')' : '❎ (off)'}\n` +
-                                     `🗑️ *ANTI DELETE MSG:* ${currentCfg.ANTI_DELETE !== 'off' ? '✅ (' + currentCfg.ANTI_DELETE + ')' : '❎ (off)'}\n` +
-                                     `💾 *RAM USAGE:* ${ramUsage} MB\n` +
-                                     `⏱️ *UPTIME:* ${hours}h ${minutes}m\n\n` +
-                                     `*Commands:* .alive, .react, .forceview, .sticker, .viewall, .status, .delete, .vv, .save`.trim();
-
-                    await sendSafeReply(sock, fromJid, { text: menuText }, msg);
-                    continue;
+                    await sendSafeReply(sock, fromJid, { text: `Current Setting: Status View = [${currentCfg.AUTO_STATUS_VIEW}]\nUsage: .status no-dl | .status off` }, msg);
                 }
+                continue;
+            }
+
+            if (command === '.delete') {
+                if (param === 'p') {
+                    updateConfig({ ANTI_DELETE: 'p' });
+                    await sendSafeReply(sock, fromJid, { text: 'Done! Anti-Delete: [p] (Send to Silent-status / SUDO DM) 🗑️' }, msg);
+                } else if (param === 'g') {
+                    updateConfig({ ANTI_DELETE: 'g' });
+                    await sendSafeReply(sock, fromJid, { text: 'Done! Anti-Delete: [g] (Send to Same Group) 🗑️' }, msg);
+                } else if (['off', 'false'].includes(param)) {
+                    updateConfig({ ANTI_DELETE: 'off' });
+                    await sendSafeReply(sock, fromJid, { text: 'Done! Anti-Delete: [off] 🛑' }, msg);
+                } else {
+                    const currentCfg = getConfig();
+                    await sendSafeReply(sock, fromJid, { text: `Current Setting: Anti-Delete = [${currentCfg.ANTI_DELETE}]\nUsage: .delete p | .delete g | .delete off` }, msg);
+                }
+                continue;
+            }
+
+            if (['.menu', '.settings', '.vars', '.help'].includes(command)) {
+                const currentCfg = getConfig();
+                const uptimeSec = Math.floor((Date.now() - startTime) / 1000);
+                const hours = Math.floor(uptimeSec / 3600);
+                const minutes = Math.floor((uptimeSec % 3600) / 60);
+                const ramUsage = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
+
+                const menuText = `⚙️ *BOT SETTINGS & STATUS (v2.0.1)*\n\n` +
+                                 `🛡️ *SUDO:* +${botUserJid ? botUserJid.split('@')[0] : 'Owner'}\n` +
+                                 `👀 *AUTO STATUS VIEW:* ${currentCfg.AUTO_STATUS_VIEW !== 'off' ? '✅ (' + currentCfg.AUTO_STATUS_VIEW + ')' : '❎ (off)'}\n` +
+                                 `🗑️ *ANTI DELETE MSG:* ${currentCfg.ANTI_DELETE !== 'off' ? '✅ (' + currentCfg.ANTI_DELETE + ')' : '❎ (off)'}\n` +
+                                 `💾 *RAM USAGE:* ${ramUsage} MB\n` +
+                                 `⏱️ *UPTIME:* ${hours}h ${minutes}m\n\n` +
+                                 `*Commands:* .alive, .react, .forceview, .sticker, .viewall, .status, .delete, .vv, .save`.trim();
+
+                await sendSafeReply(sock, fromJid, { text: menuText }, msg);
+                continue;
             }
 
             // =========================================================
-            // 4. VIEW-ONCE UNLOCKER (.vv) -> STRICTLY TO botUserJid
+            // 4. VIEW-ONCE UNLOCKER (.vv) -> STRICTLY TO Silent-status / SUDO DM
             // =========================================================
             if (command === '.vv') {
-                if (!quotedMsg || !resolvedSudoTarget) continue;
+                if (!quotedMsg || (!targetVaultGroupJid && !botUserJid)) continue;
 
-                const unwrappedVO = unwrapMessage(quotedMsg);
+                const stanzaId = contextInfo?.stanzaId;
+                const cachedMsg = stanzaId ? (recentStatusStore.get(stanzaId) || messageStore.get(stanzaId)) : null;
+                const unwrappedVO = unwrapMessage(cachedMsg?.message || quotedMsg);
                 const voType = unwrappedVO ? getContentType(unwrappedVO) : null;
 
                 if (['imageMessage', 'videoMessage', 'audioMessage'].includes(voType)) {
+                    const mediaNode = unwrappedVO[voType];
+                    if (!mediaNode?.mediaKey || mediaNode.mediaKey.length === 0) {
+                        console.log('[.vv COMMAND] Blocked: Empty mediaKey (re-pair with Android browser if on old web session).');
+                        continue;
+                    }
+
                     try {
-                        const fakeMsg = {
-                            key: { remoteJid: fromJid, id: msg.message.extendedTextMessage.contextInfo.stanzaId },
+                        const targetMsgObj = {
+                            key: cachedMsg?.key || {
+                                remoteJid: contextInfo?.remoteJid || fromJid,
+                                id: stanzaId,
+                                participant: contextInfo?.participant
+                            },
                             message: unwrappedVO
                         };
-                        const buffer = await downloadMediaMessage(fakeMsg, 'buffer', {}, { logger: pino({ level: 'silent' }) });
+
+                        const buffer = await downloadMediaMessage(
+                            targetMsgObj,
+                            'buffer',
+                            {},
+                            { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
+                        );
 
                         if (buffer) {
-                            const senderName = (msg.message.extendedTextMessage.contextInfo.participant || fromJid).split('@')[0];
-                            const payload = { 
+                            const originParticipant = contextInfo?.participant || cachedMsg?.key?.participant || fromJid;
+                            const senderName = originParticipant.split('@')[0];
+                            const payload = {
                                 caption: `🔓 *Unlocked View-Once Media*\n👤 *From:* @${senderName}\n💬 *Origin:* ${isGroup ? 'Group' : 'Private'}`,
-                                mentions: [msg.message.extendedTextMessage.contextInfo.participant || fromJid]
+                                mentions: [originParticipant]
                             };
-                            
+
                             if (voType === 'imageMessage') {
                                 payload.image = buffer;
-                                payload.mimetype = unwrappedVO.imageMessage?.mimetype || 'image/jpeg';
+                                payload.mimetype = mediaNode?.mimetype || 'image/jpeg';
                             } else if (voType === 'videoMessage') {
                                 payload.video = buffer;
-                                payload.mimetype = unwrappedVO.videoMessage?.mimetype || 'video/mp4';
+                                payload.mimetype = mediaNode?.mimetype || 'video/mp4';
                             } else if (voType === 'audioMessage') {
                                 payload.audio = buffer;
-                                payload.mimetype = unwrappedVO.audioMessage?.mimetype || 'audio/mp4';
-                                payload.ptt = !!unwrappedVO.audioMessage?.ptt;
+                                payload.mimetype = mediaNode?.mimetype || 'audio/mp4';
+                                payload.ptt = !!mediaNode?.ptt;
                             }
 
-                            if (resolvedSudoTarget.endsWith('@g.us')) {
-                                const res = await sock.sendMessage(resolvedSudoTarget, payload);
-                                if (res?.key?.id) cacheOutgoingMessage(res);
-                            } else {
-                                queueMessageToSudo(sock, resolvedSudoTarget, payload).then(res => {
-                                    if (res?.key?.id) console.log(`[.vv COMMAND] View-Once unlocked to SUDO DM (ID: ${res.key.id})`);
-                                });
-                            }
+                            await sendToVaultOrSudo(sock, targetVaultGroupJid, botUserJid, payload, '.vv COMMAND');
                         }
-                    } catch (err) {}
+                    } catch (err) {
+                        console.error('[.vv COMMAND ERROR]:', err?.message || err);
+                    }
                 } else {
-                    await sendSafeReply(sock, fromJid, { text: '⚠️ Quoted message is not a valid View-Once media.' }, msg);
+                    console.log('[.vv COMMAND] Quoted message is not valid View-Once media.');
                 }
             }
 
             // =========================================================
-            // 5. CONTENT SAVER (.save) -> STRICTLY TO botUserJid
+            // 5. CONTENT SAVER (.save) -> STRICTLY TO Silent-status / SUDO DM
             // =========================================================
             if (command === '.save') {
-                if (!quotedMsg || !resolvedSudoTarget) continue;
+                if (!quotedMsg || (!targetVaultGroupJid && !botUserJid)) continue;
 
                 try {
-                    const unwrappedSave = unwrapMessage(quotedMsg);
+                    const stanzaId = contextInfo?.stanzaId;
+                    const cachedMsg = stanzaId ? (recentStatusStore.get(stanzaId) || messageStore.get(stanzaId)) : null;
+                    const unwrappedSave = unwrapMessage(cachedMsg?.message || quotedMsg);
                     const saveType = unwrappedSave ? getContentType(unwrappedSave) : null;
 
                     if (['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage', 'stickerMessage'].includes(saveType)) {
-                        const fakeMsg = {
-                            key: { remoteJid: fromJid, id: msg.message.extendedTextMessage.contextInfo.stanzaId },
+                        const targetMsgObj = {
+                            key: cachedMsg?.key || {
+                                remoteJid: contextInfo?.remoteJid || fromJid,
+                                id: stanzaId,
+                                participant: contextInfo?.participant
+                            },
                             message: unwrappedSave
                         };
-                        const buffer = await downloadMediaMessage(fakeMsg, 'buffer', {}, { logger: pino({ level: 'silent' }) }).catch(() => null);
+
+                        const buffer = await downloadMediaMessage(
+                            targetMsgObj,
+                            'buffer',
+                            {},
+                            { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
+                        );
 
                         if (buffer) {
                             const payload = {};
@@ -889,27 +969,15 @@ async function startBot() {
                                 payload.fileName = unwrappedSave.documentMessage?.fileName || 'document';
                             }
 
-                            if (resolvedSudoTarget.endsWith('@g.us')) {
-                                const res = await sock.sendMessage(resolvedSudoTarget, payload);
-                                if (res?.key?.id) cacheOutgoingMessage(res);
-                            } else {
-                                queueMessageToSudo(sock, resolvedSudoTarget, payload).then(res => {
-                                    if (res?.key?.id) console.log(`[.save COMMAND] Content saved silently to SUDO DM (ID: ${res.key.id})`);
-                                });
-                            }
+                            await sendToVaultOrSudo(sock, targetVaultGroupJid, botUserJid, payload, '.save COMMAND');
                         }
                     } else {
                         const saveText = unwrappedSave?.conversation || unwrappedSave?.extendedTextMessage?.text || 'Text content';
-                        if (resolvedSudoTarget.endsWith('@g.us')) {
-                            const res = await sock.sendMessage(resolvedSudoTarget, { text: saveText });
-                            if (res?.key?.id) cacheOutgoingMessage(res);
-                        } else {
-                            queueMessageToSudo(sock, resolvedSudoTarget, { text: saveText }).then(res => {
-                                if (res?.key?.id) console.log(`[.save COMMAND] Text saved silently to SUDO DM (ID: ${res.key.id})`);
-                            });
-                        }
+                        await sendToVaultOrSudo(sock, targetVaultGroupJid, botUserJid, { text: saveText }, '.save COMMAND');
                     }
-                } catch (err) {}
+                } catch (err) {
+                    console.error('[.save COMMAND ERROR]:', err?.message || err);
+                }
             }
         }
     });
