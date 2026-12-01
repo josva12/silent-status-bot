@@ -90,14 +90,17 @@ function ensureBaileysStatusPatch() {
 }
 
 // =========================================================
-// UNIVERSAL NOISE & CRYPTO ERROR INTERCEPTOR (SELF-HEALING)
+// UNIVERSAL NOISE & CRYPTO ERROR INTERCEPTOR (DISK + MEMORY AUTO-REPAIR)
 // =========================================================
 const authDir = path.join(__dirname, 'auth_info');
+let activeKeysStore = null;
 
 function autoRepairBadMacSession(identifier) {
     if (!identifier) return;
-    const cleanId = String(identifier).split('.')[0].replace(/[^0-9]/g, '');
+    const cleanId = String(identifier).split('@')[0].split('.')[0].split('_')[0].replace(/[^0-9]/g, '');
     if (!cleanId || cleanId.length < 5) return;
+
+    const sessionPurgeMap = { [`${cleanId}.0`]: null };
 
     try {
         if (fs.existsSync(authDir)) {
@@ -105,12 +108,33 @@ function autoRepairBadMacSession(identifier) {
             for (const file of files) {
                 if (file.startsWith(`session-${cleanId}`)) {
                     fs.unlinkSync(path.join(authDir, file));
-                    console.log(`[AUTO-REPAIR] Cleared corrupted session: ${file}`);
+                    const keyId = file.replace(/^session-/, '').replace(/\.json$/, '');
+                    if (keyId) sessionPurgeMap[keyId] = null;
+                    console.log(`[AUTO-REPAIR] Purged corrupted session (disk + RAM): ${file}`);
                 }
             }
         }
     } catch (e) {}
+
+    if (activeKeysStore && typeof activeKeysStore.set === 'function') {
+        Promise.resolve(activeKeysStore.set({ session: sessionPurgeMap })).catch(() => {});
+    }
 }
+
+const badMacLogger = pino({ level: 'warn' }, {
+    write(chunk) {
+        try {
+            const str = String(chunk);
+            if (str.includes('Bad MAC') || str.includes('Failed to decrypt')) {
+                const obj = JSON.parse(str);
+                const jid = obj?.jid || obj?.participant || obj?.key?.participant || obj?.key?.remoteJid;
+                if (jid) autoRepairBadMacSession(jid);
+                const match = str.match(/([0-9]{5,})[._]/);
+                if (match && match[1]) autoRepairBadMacSession(match[1]);
+            }
+        } catch (e) {}
+    }
+});
 
 const isNoise = (args) => {
     const str = args.map(a => {
@@ -121,7 +145,7 @@ const isNoise = (args) => {
     }).join(' ');
 
     if (str.includes('Bad MAC')) {
-        const match = str.match(/async\s+([0-9]+)\.0/);
+        const match = str.match(/([0-9]{5,})[._]0/);
         if (match && match[1]) {
             autoRepairBadMacSession(match[1]);
         }
@@ -209,13 +233,17 @@ if (fs.existsSync(viewedPath)) {
 }
 
 let viewedSaveTimer = null;
+function flushViewedStatusesSync() {
+    try {
+        fs.writeFileSync(viewedPath, JSON.stringify(Array.from(viewedStatusSet)));
+    } catch (e) {}
+}
+
 function persistViewedStatusesToDisk() {
     if (viewedSaveTimer) return;
     viewedSaveTimer = setTimeout(() => {
         viewedSaveTimer = null;
-        try {
-            fs.writeFileSync(viewedPath, JSON.stringify(Array.from(viewedStatusSet)));
-        } catch (e) {}
+        flushViewedStatusesSync();
     }, 500);
 }
 
@@ -246,16 +274,28 @@ if (fs.existsSync(statusCachePath)) {
 }
 
 let statusCacheTimer = null;
+function flushStatusCacheSync() {
+    try {
+        const list = Array.from(recentStatusStore.values()).slice(-500);
+        fs.writeFileSync(statusCachePath, JSON.stringify(list));
+    } catch (e) {}
+}
+
 function saveStatusCacheToDisk() {
     if (statusCacheTimer) return;
     statusCacheTimer = setTimeout(() => {
         statusCacheTimer = null;
-        try {
-            const list = Array.from(recentStatusStore.values()).slice(-500);
-            fs.writeFileSync(statusCachePath, JSON.stringify(list));
-        } catch (e) {}
+        flushStatusCacheSync();
     }, 1000);
 }
+
+['SIGINT', 'SIGTERM'].forEach((sig) => {
+    process.on(sig, () => {
+        flushViewedStatusesSync();
+        flushStatusCacheSync();
+        process.exit(0);
+    });
+});
 
 const startTime = Date.now();
 let activeSock = null;
@@ -432,7 +472,7 @@ async function sendToVaultOrSudo(sock, vaultGroupJid, sudoJid, payload, logLabel
 }
 
 // =========================================================
-// STORY-BATCH SYNC ENGINE (BURST & LID-SAFE)
+// DEBOUNCED STORY AGGREGATOR (1.5s INFLUX + ATOMIC DOUBLE RECEIPT)
 // =========================================================
 const pendingStatusMap = new Map();
 let isProcessingBatch = false;
@@ -462,7 +502,7 @@ function scheduleBatchStatusQueue(sock) {
     batchScheduleTimer = setTimeout(() => {
         batchScheduleTimer = null;
         processBatchStatusQueue(sock);
-    }, 150);
+    }, 1500);
 }
 
 async function resolveStatusReadParticipant(sock, key) {
@@ -507,21 +547,21 @@ async function processBatchStatusQueue(sock) {
                 console.warn(`[STATUS WARN] No phone JID mapping yet for ${authorJid}; receipt may be rejected by server.`);
             }
 
-            const allKeys = items
+            const allAuthorKeys = items
                 .map(item => item.key ? { ...item.key, participant: resolvedAuthor || item.key.participant } : null)
                 .filter(Boolean);
             const allIds = items.map(item => item.id).filter(Boolean);
 
             try {
-                for (let i = 0; i < allKeys.length; i += 10) {
-                    const chunk = allKeys.slice(i, i + 10);
-                    await sock.readMessages(chunk);
-                    if (i + 10 < allKeys.length) {
-                        await new Promise(res => setTimeout(res, 100));
-                    }
+                if (typeof sock.sendReceipts === 'function') {
+                    await sock.sendReceipts(allAuthorKeys, 'read');
+                    await sock.sendReceipts(allAuthorKeys, 'read-self');
+                } else {
+                    await sock.readMessages(allAuthorKeys);
                 }
+
                 allIds.forEach(id => markStatusAsViewedOnDisk(id));
-                console.log(`[STORY-BATCH SYNCED 100%] Author: ${authorJid}${resolvedAuthor && resolvedAuthor !== authorJid ? ` -> ${resolvedAuthor}` : ''} | Total Slides Viewed: ${allIds.length}`);
+                console.log(`[STORY-BATCH SYNCED 100%] Author: ${authorJid}${resolvedAuthor && resolvedAuthor !== authorJid ? ` -> ${resolvedAuthor}` : ''} | Slides: ${allIds.length} | Receipts: read + read-self`);
             } catch (err) {
                 console.error(`[STORY-BATCH ERROR] Author: ${authorJid}:`, err?.message || err);
             }
@@ -621,14 +661,17 @@ async function startBot() {
         }
     }
 
+    const cacheableKeys = makeCacheableSignalKeyStore(state.keys, badMacLogger);
+    activeKeysStore = cacheableKeys;
+
     const sock = makeWASocket({
         ...(version ? { version } : {}),
         browser: Browsers.android('13'),
         auth: {
             creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' }))
+            keys: cacheableKeys
         },
-        logger: pino({ level: 'silent' }),
+        logger: badMacLogger,
         generateHighQualityLinkPreview: false,
         keepAliveIntervalMs: 30000,
         connectTimeoutMs: 60000,
@@ -726,7 +769,7 @@ async function startBot() {
 
             if (!initialActiveLogged) {
                 initialActiveLogged = true;
-                console.log(`✅ Silent Status Bot Active v2.0.2! Designed by Josva.`);
+                console.log(`✅ Silent Status Bot Active v2.0.3! Designed by Josva.`);
             }
 
             // Auto-detect private vault group if present
@@ -753,7 +796,7 @@ async function startBot() {
                         const sudoJid = sock.user ? jidNormalizedUser(sock.user.id) : null;
                         if (sudoJid) {
                             const currentCfg = getConfig();
-                            const notifyText = `🚀 *SILENT STATUS BOT IS ONLINE (v2.0.2)*\n` +
+                            const notifyText = `🚀 *SILENT STATUS BOT IS ONLINE (v2.0.3)*\n` +
                                                `_Designed by Josva_\n\n` +
                                                `⚙️ *ACTIVE SETTINGS:*\n` +
                                                `• Status View: *${currentCfg.AUTO_STATUS_VIEW}*\n` +
@@ -1060,7 +1103,7 @@ async function startBot() {
                 const minutes = Math.floor((uptimeSec % 3600) / 60);
                 const ramUsage = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
 
-                const menuText = `⚙️ *BOT SETTINGS & STATUS (v2.0.2)*\n\n` +
+                const menuText = `⚙️ *BOT SETTINGS & STATUS (v2.0.3)*\n\n` +
                                  `🛡️ *SUDO:* +${botUserJid ? botUserJid.split('@')[0] : 'Owner'}\n` +
                                  `👀 *AUTO STATUS VIEW:* ${currentCfg.AUTO_STATUS_VIEW !== 'off' ? '✅ (' + currentCfg.AUTO_STATUS_VIEW + ')' : '❎ (off)'}\n` +
                                  `🗑️ *ANTI DELETE MSG:* ${currentCfg.ANTI_DELETE !== 'off' ? '✅ (' + currentCfg.ANTI_DELETE + ')' : '❎ (off)'}\n` +
