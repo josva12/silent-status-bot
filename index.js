@@ -26,26 +26,44 @@ function ensureBaileysStatusPatch() {
         if (!fs.existsSync(msgRecvPath)) return false;
 
         let src = fs.readFileSync(msgRecvPath, 'utf-8');
-        if (src.includes('CB:status')) {
+        if (src.includes('SILENT_STATUS_PATCH_V2')) {
             baileysStatusPatched = true;
             return true;
         }
 
         const handleStatusSnippet =
+            `// SILENT_STATUS_PATCH_V2\n` +
             `const handleStatus = async (node) => {\n` +
             `    try {\n` +
             `        const from = node.attrs?.from;\n` +
             `        const hasEnc = Array.isArray(node.content) && node.content.some(c => c?.tag === 'enc');\n` +
             `        if ((from === 'status@broadcast' || (typeof from === 'string' && from.endsWith('@g.us'))) && hasEnc) {\n` +
+            `            if (node.attrs?.participant_pn && !node.attrs?.participant_pn.endsWith('@lid')) {\n` +
+            `                node.attrs.sender_pn = node.attrs.sender_pn || node.attrs.participant_pn;\n` +
+            `            }\n` +
             `            await handleMessage(node);\n` +
             `        } else {\n` +
             `            await sendMessageAck(node);\n` +
             `        }\n` +
             `    } catch (error) {\n` +
+            `        console.error('[STATUS DECRYPT ERROR]', node?.attrs?.id, node?.attrs?.participant, error?.message || error);\n` +
             `        onUnexpectedError(error, 'handling status stanza');\n` +
             `        try { await sendMessageAck(node); } catch {}\n` +
             `    }\n` +
             `};\n`;
+
+        if (src.includes('CB:status')) {
+            const oldHandleStatusRegex = /const handleStatus = async \(node\) => \{[\s\S]*?\n\};\n/;
+            if (oldHandleStatusRegex.test(src)) {
+                src = src.replace(oldHandleStatusRegex, handleStatusSnippet);
+                fs.writeFileSync(msgRecvPath, src, 'utf-8');
+                baileysStatusPatched = true;
+                console.log('[BAILEYS PATCH] Upgraded CB:status handler to V2.');
+                return true;
+            }
+            baileysStatusPatched = true;
+            return true;
+        }
 
         const mapRegex = /(const\s+offlineNodeProcessor\s*=\s*makeOfflineNodeProcessor\s*\(\s*new\s+Map\s*\(\s*\[[\s\S]*?\[['"]notification['"]\s*,\s*handleNotification\])/;
         const wsRegex = /(ws\.on\(['"]CB:notification['"][\s\S]*?\}\);)/;
@@ -63,7 +81,7 @@ function ensureBaileysStatusPatch() {
 
         fs.writeFileSync(msgRecvPath, src, 'utf-8');
         baileysStatusPatched = true;
-        console.log('[BAILEYS PATCH] Applied CB:status & status-receipt handler to messages-recv.js.');
+        console.log('[BAILEYS PATCH] Applied CB:status & status-receipt handler (V2) to messages-recv.js.');
         return true;
     } catch (err) {
         console.warn('[BAILEYS PATCH] Failed to patch messages-recv.js:', err?.message || err);
@@ -190,6 +208,17 @@ if (fs.existsSync(viewedPath)) {
     } catch (e) {}
 }
 
+let viewedSaveTimer = null;
+function persistViewedStatusesToDisk() {
+    if (viewedSaveTimer) return;
+    viewedSaveTimer = setTimeout(() => {
+        viewedSaveTimer = null;
+        try {
+            fs.writeFileSync(viewedPath, JSON.stringify(Array.from(viewedStatusSet)));
+        } catch (e) {}
+    }, 500);
+}
+
 function markStatusAsViewedOnDisk(id) {
     if (!id) return;
     viewedStatusSet.add(id);
@@ -199,9 +228,7 @@ function markStatusAsViewedOnDisk(id) {
         viewedStatusSet.delete(first);
     }
 
-    try {
-        fs.writeFileSync(viewedPath, JSON.stringify(Array.from(viewedStatusSet)));
-    } catch (e) {}
+    persistViewedStatusesToDisk();
 }
 
 const messageStore = new Map();
@@ -218,11 +245,16 @@ if (fs.existsSync(statusCachePath)) {
     } catch (e) {}
 }
 
+let statusCacheTimer = null;
 function saveStatusCacheToDisk() {
-    try {
-        const list = Array.from(recentStatusStore.values()).slice(-500);
-        fs.writeFileSync(statusCachePath, JSON.stringify(list));
-    } catch (e) {}
+    if (statusCacheTimer) return;
+    statusCacheTimer = setTimeout(() => {
+        statusCacheTimer = null;
+        try {
+            const list = Array.from(recentStatusStore.values()).slice(-500);
+            fs.writeFileSync(statusCachePath, JSON.stringify(list));
+        } catch (e) {}
+    }, 1000);
 }
 
 const startTime = Date.now();
@@ -280,9 +312,14 @@ async function safeDownloadMedia(sock, targetMsgObj) {
         return await downloadMediaMessage(targetMsgObj, 'buffer', {}, ctx);
     } catch (err) {
         const status = err?.output?.statusCode ?? err?.status;
-        if ([403, 404, 410].includes(status) || String(err?.message || '').includes('Failed to fetch stream')) {
+        const msgStr = String(err?.message || '');
+        if (
+            [403, 404, 410].includes(status) ||
+            msgStr.includes('Failed to fetch stream') ||
+            msgStr.includes('No valid media URL or directPath')
+        ) {
             try {
-                console.log(`[MEDIA REUPLOAD] CDN returned ${status || 'fetch error'}, requesting media re-upload...`);
+                console.log(`[MEDIA REUPLOAD] ${status || 'Missing/expired URL'}, requesting media re-upload...`);
                 const refreshed = await Promise.race([
                     sock.updateMediaMessage(targetMsgObj),
                     new Promise((_, rej) => setTimeout(() => rej(new Error('Media reupload timed out (15s)')), 15000))
@@ -466,6 +503,10 @@ async function processBatchStatusQueue(sock) {
             if (!items || items.length === 0) continue;
 
             const resolvedAuthor = await resolveStatusReadParticipant(sock, items[0].key);
+            if (resolvedAuthor && resolvedAuthor.endsWith('@lid')) {
+                console.warn(`[STATUS WARN] No phone JID mapping yet for ${authorJid}; receipt may be rejected by server.`);
+            }
+
             const allKeys = items
                 .map(item => item.key ? { ...item.key, participant: resolvedAuthor || item.key.participant } : null)
                 .filter(Boolean);
@@ -606,11 +647,15 @@ async function startBot() {
         }
     });
 
-    // Monitor async <ack> rejections from WhatsApp (e.g., 479 smax-invalid on status receipts)
+    // Monitor ALL receipt <ack> rejections (e.g., 479 smax-invalid) & retry failed status IDs
     if (sock.ws) {
         sock.ws.on('CB:ack', (node) => {
-            if (node.attrs?.error && (node.attrs?.from === 'status@broadcast' || node.attrs?.to === 'status@broadcast' || recentStatusStore.has(node.attrs?.id))) {
+            if (node.attrs?.error && (node.attrs?.class === 'receipt' || node.attrs?.from === 'status@broadcast' || node.attrs?.to === 'status@broadcast' || recentStatusStore.has(node.attrs?.id))) {
                 console.error('[STATUS RECEIPT REJECTED]', JSON.stringify(node.attrs));
+                if (node.attrs?.id && viewedStatusSet.has(node.attrs.id)) {
+                    viewedStatusSet.delete(node.attrs.id);
+                    persistViewedStatusesToDisk();
+                }
             }
         });
     }
@@ -757,6 +802,13 @@ async function startBot() {
         const statusUpdates = [];
         for (const msg of m.messages) {
             if (msg.key && msg.key.remoteJid === 'status@broadcast' && !msg.key.fromMe) {
+                const rawPart = msg.key.participant || msg.participant;
+                const isOwnStatus = rawPart && (
+                    (botUserJid && areJidsSameUser(rawPart, botUserJid)) ||
+                    (botLid && areJidsSameUser(rawPart, botLid))
+                );
+                if (isOwnStatus) continue;
+
                 console.log(`[STATUS RECEIVED] id=${msg.key.id} participant=${msg.key.participant} alt=${msg.key.participantAlt || 'none'} hasMsg=${!!msg.message}`);
                 trackStatusKey(msg);
                 if (currentCfg.AUTO_STATUS_VIEW !== 'off') {
