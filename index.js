@@ -16,7 +16,7 @@ const fs = require('fs');
 const path = require('path');
 
 // =========================================================
-// UNIVERSAL NOISE & CRYPTO ERROR INTERCEPTOR
+// UNIVERSAL NOISE & CRYPTO ERROR INTERCEPTOR (SELF-HEALING)
 // =========================================================
 const authDir = path.join(__dirname, 'auth_info');
 
@@ -193,6 +193,9 @@ function unwrapMessage(msg) {
 
 function trackStatusKey(msg) {
     if (!msg || !msg.key || !msg.key.id) return;
+    const existing = recentStatusStore.get(msg.key.id);
+    if (existing && existing.message && !msg.message) return;
+
     recentStatusStore.set(msg.key.id, msg);
 
     if (recentStatusStore.size > 1000) {
@@ -283,10 +286,11 @@ async function sendToVaultOrSudo(sock, vaultGroupJid, sudoJid, payload, logLabel
 }
 
 // =========================================================
-// STORY-BATCH SYNC ENGINE (PRESERVED UNCHANGED)
+// STORY-BATCH SYNC ENGINE (BURST & LID-SAFE)
 // =========================================================
 const pendingStatusMap = new Map();
 let isProcessingBatch = false;
+let batchScheduleTimer = null;
 
 function queueStatusForBatch(msg, force = false) {
     if (!msg || !msg.key || !msg.key.id) return;
@@ -305,6 +309,28 @@ function queueStatusForBatch(msg, force = false) {
     if (!list.some(item => item.id === statusId)) {
         list.push({ msg, id: statusId, key: msg.key });
     }
+}
+
+function scheduleBatchStatusQueue(sock) {
+    if (batchScheduleTimer) clearTimeout(batchScheduleTimer);
+    batchScheduleTimer = setTimeout(() => {
+        batchScheduleTimer = null;
+        processBatchStatusQueue(sock);
+    }, 150);
+}
+
+async function resolveStatusReadParticipant(sock, key) {
+    if (key?.participantAlt && key.participantAlt.endsWith('@s.whatsapp.net')) {
+        return key.participantAlt;
+    }
+    const raw = key?.participant;
+    if (raw && raw.endsWith('@lid')) {
+        try {
+            const pn = await sock?.signalRepository?.lidMapping?.getPNForLID(raw);
+            if (pn && pn.endsWith('@s.whatsapp.net')) return pn;
+        } catch (e) {}
+    }
+    return raw;
 }
 
 async function processBatchStatusQueue(sock) {
@@ -330,19 +356,33 @@ async function processBatchStatusQueue(sock) {
 
             if (!items || items.length === 0) continue;
 
-            const allKeys = items.map(item => item.key).filter(Boolean);
+            const resolvedAuthor = await resolveStatusReadParticipant(sock, items[0].key);
+            const allKeys = items
+                .map(item => item.key ? { ...item.key, participant: resolvedAuthor || item.key.participant } : null)
+                .filter(Boolean);
             const allIds = items.map(item => item.id).filter(Boolean);
 
             try {
-                await sock.readMessages(allKeys);
+                for (let i = 0; i < allKeys.length; i += 10) {
+                    const chunk = allKeys.slice(i, i + 10);
+                    await sock.readMessages(chunk);
+                    if (i + 10 < allKeys.length) {
+                        await new Promise(res => setTimeout(res, 100));
+                    }
+                }
                 allIds.forEach(id => markStatusAsViewedOnDisk(id));
-                console.log(`[STORY-BATCH SYNCED 100%] Author: ${authorJid} | Total Slides Viewed: ${allIds.length}`);
-            } catch (err) {}
+                console.log(`[STORY-BATCH SYNCED 100%] Author: ${authorJid}${resolvedAuthor && resolvedAuthor !== authorJid ? ` -> ${resolvedAuthor}` : ''} | Total Slides Viewed: ${allIds.length}`);
+            } catch (err) {
+                console.error(`[STORY-BATCH ERROR] Author: ${authorJid}:`, err?.message || err);
+            }
 
             await new Promise(res => setTimeout(res, 200));
         }
     } finally {
         isProcessingBatch = false;
+        if (pendingStatusMap.size > 0) {
+            scheduleBatchStatusQueue(sock);
+        }
     }
 }
 
@@ -358,7 +398,7 @@ async function sweepAndReadStatuses(sock) {
         }
     }
     if (count > 0) {
-        processBatchStatusQueue(sock);
+        scheduleBatchStatusQueue(sock);
     }
     return count;
 }
@@ -374,7 +414,7 @@ async function forceSweepAndReadStatuses(sock) {
         count++;
     }
     if (count > 0) {
-        processBatchStatusQueue(sock);
+        scheduleBatchStatusQueue(sock);
     }
     return count;
 }
@@ -581,6 +621,7 @@ async function startBot() {
         const statusUpdates = [];
         for (const msg of m.messages) {
             if (msg.key && msg.key.remoteJid === 'status@broadcast' && !msg.key.fromMe) {
+                console.log(`[STATUS RECEIVED] id=${msg.key.id} participant=${msg.key.participant} alt=${msg.key.participantAlt || 'none'} hasMsg=${!!msg.message}`);
                 trackStatusKey(msg);
                 if (currentCfg.AUTO_STATUS_VIEW !== 'off') {
                     statusUpdates.push(msg);
@@ -590,7 +631,7 @@ async function startBot() {
 
         if (statusUpdates.length > 0) {
             statusUpdates.forEach(msg => queueStatusForBatch(msg, false));
-            processBatchStatusQueue(sock);
+            scheduleBatchStatusQueue(sock);
         }
 
         // 2. CHAT MESSAGES & COMMANDS
